@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>Laser Arena AR</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,sans-serif;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
+  video,canvas{position:fixed;inset:0;width:100%;height:100%}
+  video{object-fit:cover;background:#111}
+  #hud{position:fixed;top:0;left:0;right:0;display:flex;justify-content:space-between;padding:10px 14px;font-weight:700;text-shadow:0 0 6px #000;pointer-events:none}
+  #bar{width:120px;height:10px;border:1px solid #fff;border-radius:6px;overflow:hidden;margin-top:4px}
+  #hp{height:100%;width:100%;background:#2fff7a;transition:width .2s}
+  #fire{position:fixed;right:22px;bottom:30px;width:96px;height:96px;border-radius:50%;border:3px solid #fff;background:rgba(255,40,80,.55);font-size:16px;font-weight:800;color:#fff;box-shadow:0 0 18px #ff2850}
+  #fire:active{transform:scale(.92);background:rgba(255,40,80,.85)}
+  #menu{position:fixed;inset:0;background:rgba(0,0,0,.82);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;gap:14px}
+  #menu h1{margin:0;font-size:32px;color:#4df;text-shadow:0 0 14px #4df}
+  #menu p{margin:0;max-width:340px;opacity:.9;line-height:1.4}
+  button.main{padding:14px 34px;font-size:18px;font-weight:800;border:0;border-radius:30px;background:#4df;color:#003}
+  #flash{position:fixed;inset:0;background:rgba(255,0,0,.35);opacity:0;pointer-events:none;transition:opacity .25s}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div id="flash"></div>
+<div id="hud">
+  <div>Score: <span id="score">0</span><br>Wave: <span id="wave">1</span></div>
+  <div style="text-align:right">Health<div id="bar"><div id="hp"></div></div></div>
+</div>
+<button id="fire">FIRE</button>
+
+<div id="menu">
+  <h1>LASER ARENA AR</h1>
+  <p id="msg">Phone ko seedha pakdo, camera allow karo, aur charo taraf ghoom ke robots ko shoot karo. Screen ke beech wale crosshair se nishana lagao.</p>
+  <button class="main" id="start">START</button>
+</div>
+
+<script>
+(()=>{
+const cam=document.getElementById('cam'),cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const $=id=>document.getElementById(id);
+let W,H;function resize(){W=cv.width=innerWidth;H=cv.height=innerHeight}
+addEventListener('resize',resize);resize();
+
+// ---------- state ----------
+let running=false,score=0,hp=100,wave=1,enemies=[],beams=[],sparks=[],lastT=0,spawnT=0,toSpawn=0,cooldown=0;
+let yaw=0,pitch=0,alpha0=null,gyro=false,dragYaw=0,dragPitch=0;
+const FOVH=60; // degrees horizontal
+const fovV=()=>FOVH*H/W;
+const norm=a=>((a+540)%360)-180;
+
+// ---------- audio ----------
+let ac;function beep(f,d,type='square',v=.08){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();
+ const o=ac.createOscillator(),g=ac.createGain();o.type=type;o.frequency.value=f;g.gain.value=v;
+ o.connect(g);g.connect(ac.destination);o.start();
+ o.frequency.exponentialRampToValueAtTime(f/3,ac.currentTime+d);g.gain.exponentialRampToValueAtTime(.001,ac.currentTime+d);
+ o.stop(ac.currentTime+d)}catch(e){}}
+const vib=p=>navigator.vibrate&&navigator.vibrate(p);
+
+// ---------- sensors ----------
+function onOri(e){
+  if(e.alpha==null||e.beta==null)return;
+  gyro=true;
+  if(alpha0===null)alpha0=e.alpha;
+  yaw=norm(-(e.alpha-alpha0));
+  pitch=Math.max(-80,Math.min(80,e.beta-90));
+}
+async function startSensors(){
+  try{
+    if(typeof DeviceOrientationEvent!=='undefined'&&DeviceOrientationEvent.requestPermission){
+      const r=await DeviceOrientationEvent.requestPermission();if(r!=='granted')return;
+    }
+  }catch(e){}
+  addEventListener('deviceorientation',onOri,true);
+}
+// fallback: drag to look around if no gyro
+let drag=null;
+cv.addEventListener('touchstart',e=>{if(!gyro)drag=e.touches[0]},{passive:true});
+cv.addEventListener('touchmove',e=>{if(!gyro&&drag){const t=e.touches[0];
+  dragYaw=norm(dragYaw-(t.clientX-drag.clientX)*.25);
+  dragPitch=Math.max(-60,Math.min(60,dragPitch+(t.clientY-drag.clientY)*.2));
+  yaw=dragYaw;pitch=dragPitch;drag=t}},{passive:true});
+cv.addEventListener('touchend',()=>drag=null);
+
+// ---------- camera ----------
+async function startCamera(){
+  const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}},audio:false});
+  cam.srcObject=s;await cam.play();
+}
+
+// ---------- game ----------
+function spawnEnemy(){
+  const a=Math.random()*360-180;
+  enemies.push({yaw:a,pitch:Math.random()*30-8,dist:14+Math.random()*4,
+    speed:.6+wave*.12+Math.random()*.3,hp:1+(wave>3&&Math.random()<.3?1:0),
+    wob:Math.random()*6,drift:(Math.random()-.5)*10,flash:0});
+}
+function startWave(){toSpawn=4+wave*2;spawnT=0;$('wave').textContent=wave}
+function reset(){score=0;hp=100;wave=1;enemies=[];beams=[];sparks=[];alpha0=null;dragYaw=0;dragPitch=0;
+  $('score').textContent=0;$('hp').style.width='100%';startWave()}
+
+function project(e){
+  const dx=norm(e.yaw-yaw),dy=e.pitch-pitch;
+  return{x:W/2+dx/FOVH*W,y:H/2-dy/fovV()*H,ok:Math.abs(dx)<90};
+}
+function sizeOf(e){return Math.max(26,W*0.5/e.dist)}
+
+function fire(){
+  if(!running||cooldown>0)return;
+  cooldown=.22;beep(900,.18,'sawtooth');vib(15);
+  beams.push({t:.12});
+  // hit test: nearest enemy to crosshair
+  let best=null,bd=1e9;
+  for(const e of enemies){const p=project(e);if(!p.ok)continue;
+    const r=sizeOf(e)*.6,d=Math.hypot(p.x-W/2,p.y-H/2);
+    if(d<r&&e.dist<bd){best=e;bd=e.dist}}
+  if(best){
+    best.hp--;best.flash=.15;
+    const p=project(best);
+    for(let i=0;i<10;i++)sparks.push({x:p.x,y:p.y,vx:(Math.random()-.5)*300,vy:(Math.random()-.5)*300,t:.4});
+    if(best.hp<=0){enemies.splice(enemies.indexOf(best),1);score+=10*wave;$('score').textContent=score;beep(200,.3,'square',.1);vib(30)}
+  }
+}
+$('fire').addEventListener('touchstart',e=>{e.preventDefault();fire()},{passive:false});
+$('fire').addEventListener('click',fire);
+
+function hurt(){
+  hp-=12;$('hp').style.width=Math.max(0,hp)+'%';
+  $('hp').style.background=hp>50?'#2fff7a':hp>25?'#ffd02f':'#ff3b3b';
+  const f=$('flash');f.style.opacity=1;setTimeout(()=>f.style.opacity=0,120);
+  beep(120,.3,'sawtooth',.12);vib([60,40,60]);
+  if(hp<=0)gameOver();
+}
+function gameOver(){
+  running=false;
+  $('menu').style.display='flex';
+  $('menu').querySelector('h1').textContent='GAME OVER';
+  $('msg').textContent='Score: '+score+'  |  Wave: '+wave;
+  $('start').textContent='PLAY AGAIN';
+}
+
+function drawEnemy(e){
+  const p=project(e);if(!p.ok)return;
+  const s=sizeOf(e),x=p.x+Math.sin(e.wob)*s*.08,y=p.y;
+  ctx.save();ctx.translate(x,y);
+  const col=e.flash>0?'#fff':(e.hp>1?'#ff9a2f':'#ff2d55');
+  ctx.shadowColor=col;ctx.shadowBlur=s*.4;
+  // body
+  ctx.fillStyle='#1b1f2a';ctx.strokeStyle=col;ctx.lineWidth=Math.max(2,s*.05);
+  ctx.beginPath();ctx.roundRect(-s*.3,-s*.1,s*.6,s*.55,s*.1);ctx.fill();ctx.stroke();
+  // head
+  ctx.beginPath();ctx.arc(0,-s*.28,s*.22,0,7);ctx.fill();ctx.stroke();
+  // eyes
+  ctx.fillStyle=col;ctx.beginPath();ctx.arc(-s*.08,-s*.3,s*.045,0,7);ctx.arc(s*.08,-s*.3,s*.045,0,7);ctx.fill();
+  // arms/gun
+  ctx.beginPath();ctx.moveTo(-s*.3,0);ctx.lineTo(-s*.5,s*.15);ctx.moveTo(s*.3,0);ctx.lineTo(s*.5,s*.15);ctx.stroke();
+  ctx.restore();
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  for(const e of enemies.slice().sort((a,b)=>b.dist-a.dist))drawEnemy(e);
+  // beams
+  for(const b of beams){
+    ctx.strokeStyle='rgba(255,60,90,'+(b.t/.12)+')';ctx.lineWidth=5;ctx.shadowColor='#f25';ctx.shadowBlur=14;
+    ctx.beginPath();ctx.moveTo(W-70,H-80);ctx.lineTo(W/2,H/2);ctx.stroke();
+  }
+  ctx.shadowBlur=0;
+  for(const s of sparks){ctx.fillStyle='rgba(255,220,80,'+(s.t/.4)+')';ctx.fillRect(s.x,s.y,4,4)}
+  // crosshair
+  ctx.strokeStyle='#4df';ctx.lineWidth=2;ctx.shadowColor='#4df';ctx.shadowBlur=8;
+  ctx.beginPath();ctx.arc(W/2,H/2,22,0,7);ctx.moveTo(W/2-34,H/2);ctx.lineTo(W/2-10,H/2);
+  ctx.moveTo(W/2+10,H/2);ctx.lineTo(W/2+34,H/2);ctx.moveTo(W/2,H/2-34);ctx.lineTo(W/2,H/2-10);
+  ctx.moveTo(W/2,H/2+10);ctx.lineTo(W/2,H/2+34);ctx.stroke();ctx.shadowBlur=0;
+  // off-screen arrows
+  for(const e of enemies){
+    const dx=norm(e.yaw-yaw);
+    if(Math.abs(dx)>FOVH/2){
+      const left=dx<0;ctx.fillStyle='rgba(255,45,85,.8)';
+      ctx.beginPath();const ax=left?20:W-20,ay=H/2;
+      ctx.moveTo(ax,ay);ctx.lineTo(ax+(left?-14:14),ay-12);ctx.lineTo(ax+(left?-14:14),ay+12);ctx.fill();
+    }
+  }
+}
+
+function loop(t){
+  const dt=Math.min(.05,(t-lastT)/1000||0);lastT=t;
+  if(running){
+    cooldown-=dt;
+    if(toSpawn>0){spawnT-=dt;if(spawnT<=0){spawnEnemy();toSpawn--;spawnT=1.6}}
+    for(let i=enemies.length-1;i>=0;i--){
+      const e=enemies[i];e.dist-=e.speed*dt;e.wob+=dt*3;e.yaw=norm(e.yaw+e.drift*dt*.2);
+      e.pitch+=Math.sin(e.wob)*dt*3;if(e.flash>0)e.flash-=dt;
+      if(e.dist<=1.5){enemies.splice(i,1);hurt()}
+    }
+    for(const b of beams)b.t-=dt;beams=beams.filter(b=>b.t>0);
+    for(const s of sparks){s.x+=s.vx*dt;s.y+=s.vy*dt;s.t-=dt}sparks=sparks.filter(s=>s.t>0);
+    if(toSpawn===0&&enemies.length===0&&running){wave++;startWave()}
+  }
+  draw();requestAnimationFrame(loop);
+}
+
+$('start').addEventListener('click',async()=>{
+  $('start').disabled=true;
+  try{
+    await startCamera();
+  }catch(e){
+    $('msg').textContent='Camera chalu nahi hua ('+e.name+'). Browser mein camera permission allow karo, aur page https:// se kholo.';
+    $('start').disabled=false;return;
+  }
+  await startSensors();
+  try{ac=ac||new (window.AudioContext||window.webkitAudioContext)()}catch(e){}
+  try{if(document.documentElement.requestFullscreen)await document.documentElement.requestFullscreen()}catch(e){}
+  reset();running=true;$('menu').style.display='none';$('start').disabled=false;
+  setTimeout(()=>{if(!gyro)$('msg').textContent='Gyro nahi mila: screen par ungli se drag karke ghoomo.'},1500);
+});
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
